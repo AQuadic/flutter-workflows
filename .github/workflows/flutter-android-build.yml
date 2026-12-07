@@ -646,13 +646,15 @@ jobs:
               | grep "uses-permission" \
               | sed "s/.*name='//" | sed "s/'.*$//" \
               | sort)
-            PERM_COUNT=$(echo "$PERMS" | grep -c . 2>/dev/null || echo 0)
+            PERM_COUNT=$(echo "$PERMS" | grep -c . 2>/dev/null || true)
+            PERM_COUNT=${PERM_COUNT:-0}
             echo "$PERMS" | head -20 | while read -r p; do echo "  • $p"; done
             echo "  Total permissions: $PERM_COUNT"
           else
             # fallback بدون aapt — نعدّ من binary الـ manifest
             PERM_COUNT=$(strings "$WORK_DIR/AndroidManifest.xml" 2>/dev/null \
-              | grep -c "android.permission" || echo 0)
+              | grep -c "android.permission" || true)
+            PERM_COUNT=${PERM_COUNT:-0}
             echo "  (aapt not available — estimated permission count: $PERM_COUNT)"
           fi
 
