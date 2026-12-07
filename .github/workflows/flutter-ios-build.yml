@@ -223,12 +223,28 @@ jobs:
             echo "✓ Using provided bundle-id: $BUNDLE_ID"
           else
             echo "🔍 Detecting bundle ID from project.pbxproj..."
-            # 1. Read directly from project.pbxproj
-            BUNDLE_ID=$(grep -E 'PRODUCT_BUNDLE_IDENTIFIER = [a-zA-Z0-9\.]+' ios/Runner.xcodeproj/project.pbxproj 2>/dev/null \
-              | grep -v 'RunnerTests' \
-              | head -n 1 \
-              | sed 's/.*= //;s/;//;s/ //g' \
-              | tr -d '[:space:]')
+            # 1. The Runner target's Release setting. Not the first
+            #    PRODUCT_BUNDLE_IDENTIFIER of the file: with an app extension
+            #    (e.g. a Notification Service Extension) that one can be the
+            #    extension's, and the whole app would be signed as it.
+            #    (xcodeproj comes with fastlane.)
+            BUNDLE_ID=$(ruby -e '
+              require "xcodeproj"
+              project = Xcodeproj::Project.open("ios/Runner.xcodeproj")
+              runner = project.targets.find { |t| t.name == "Runner" }
+              config = runner && runner.build_configurations.find { |c| c.name == "Release" }
+              print(config ? config.build_settings["PRODUCT_BUNDLE_IDENTIFIER"].to_s : "")
+            ' 2>/dev/null || true)
+
+            # 1b. Fallback: the shortest id of the file (an extension's id
+            #     extends the app's).
+            if [ -z "$BUNDLE_ID" ]; then
+              BUNDLE_ID=$(grep -E 'PRODUCT_BUNDLE_IDENTIFIER = [a-zA-Z0-9\.]+' ios/Runner.xcodeproj/project.pbxproj 2>/dev/null \
+                | grep -v 'RunnerTests' \
+                | sed 's/.*= //;s/;//;s/ //g' \
+                | tr -d '[:blank:]' \
+                | awk '{ print length, $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
+            fi
 
             # 2. Fallback: xcodebuild
             if [ -z "$BUNDLE_ID" ]; then
@@ -261,6 +277,49 @@ jobs:
 
           echo "bundle-id=$BUNDLE_ID" >> $GITHUB_OUTPUT
 
+      # ── Detect App Extensions ──────────────────────────────────────────────
+      # App extensions embedded in Runner (e.g. a Notification Service
+      # Extension) need their own App Store profile. Writes one line per
+      # extension to /tmp/app_extensions.txt: "<target name> <bundle id>".
+      # With `bundle-id`, an extension id that extends the app's original id
+      # gets the new id as prefix (com.old.app.Ext -> com.new.app.Ext).
+      - name: Detect App Extensions
+        id: detect-extensions
+        env:
+          BUNDLE_ID: ${{ steps.detect-bundle.outputs.bundle-id }}
+        run: |
+          ruby -e '
+            require "xcodeproj"
+            project = Xcodeproj::Project.open("ios/Runner.xcodeproj")
+            release_id = lambda do |target|
+              config = target.build_configurations.find { |c| c.name == "Release" }
+              config ? config.build_settings["PRODUCT_BUNDLE_IDENTIFIER"].to_s : ""
+            end
+            runner = project.targets.find { |t| t.name == "Runner" }
+            original_app_id = runner ? release_id.call(runner) : ""
+            app_id = ENV.fetch("BUNDLE_ID")
+            lines = []
+            (runner ? runner.dependencies : []).each do |dependency|
+              target = dependency.target
+              next unless target && target.product_type == "com.apple.product-type.app-extension"
+              id = release_id.call(target)
+              next if id.empty?
+              if !original_app_id.empty? && id.start_with?("#{original_app_id}.")
+                id = app_id + id.delete_prefix(original_app_id)
+              end
+              lines << "#{target.name} #{id}"
+            end
+            File.write("/tmp/app_extensions.txt", lines.map { |l| l + "\n" }.join)
+          '
+          if [ -s /tmp/app_extensions.txt ]; then
+            echo "✓ App extensions:"
+            sed 's/^/  - /' /tmp/app_extensions.txt
+          else
+            echo "✓ No app extensions"
+          fi
+          IDS=$(cut -d' ' -f2 /tmp/app_extensions.txt | paste -sd, -)
+          echo "ids=$IDS" >> $GITHUB_OUTPUT
+
       # ── Run Fastlane Match (readonly on CI) ────────────────────────────────
       - name: Run Fastlane Match
         env:
@@ -270,16 +329,22 @@ jobs:
           CERTIFICATES_REPO_TOKEN: ${{ secrets.CERTIFICATES_REPO_TOKEN }}
           APPSTORE_ACCOUNT_ID: ${{ secrets.APPSTORE_ACCOUNT_ID }}
         run: |
+          # The app and each app extension (comma-separated for match).
+          APP_IDENTIFIERS="${{ steps.detect-bundle.outputs.bundle-id }}"
+          if [ -n "${{ steps.detect-extensions.outputs.ids }}" ]; then
+            APP_IDENTIFIERS="${APP_IDENTIFIERS},${{ steps.detect-extensions.outputs.ids }}"
+          fi
+
           echo "🔐 Running Fastlane Match..."
           echo "  - Repo: ${REPO_NAME}"
-          echo "  - App Identifier: ${{ steps.detect-bundle.outputs.bundle-id }}"
+          echo "  - App Identifiers: ${APP_IDENTIFIERS}"
           echo "  - Branch: ${APPSTORE_ACCOUNT_ID}"
           echo "  - Password Length: ${#MATCH_PASSWORD}"
 
           fastlane match appstore \
             --git_url "https://x-access-token:${CERTIFICATES_REPO_TOKEN}@github.com/${REPO_NAME}.git" \
             --git_branch "${APPSTORE_ACCOUNT_ID}" \
-            --app_identifier "${{ steps.detect-bundle.outputs.bundle-id }}" \
+            --app_identifier "${APP_IDENTIFIERS}" \
             --api_key_path /tmp/api_key.json \
             --readonly \
             --verbose
@@ -543,41 +608,54 @@ jobs:
           BUNDLE_ID="${{ steps.detect-bundle.outputs.bundle-id }}"
           TEAM_ID="${{ steps.config.outputs.team_id }}"
 
-          # 1. Check if match/sigh environment variable is set
-          VAR_NAME="sigh_${BUNDLE_ID//./_}_appstore_profile-name"
-          PROFILE_NAME="${!VAR_NAME}"
-          if [ -z "$PROFILE_NAME" ]; then
-            VAR_NAME_DOT="sigh_${BUNDLE_ID}_appstore_profile-name"
-            PROFILE_NAME="${!VAR_NAME_DOT}"
-          fi
-
-          # 2. Read profile name directly from installed mobileprovision files
-          if [ -z "$PROFILE_NAME" ]; then
-            PROVISIONING_PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
-            if [ -d "$PROVISIONING_PROFILES_DIR" ]; then
-              for p in "$PROVISIONING_PROFILES_DIR"/*.mobileprovision; do
-                if [ -f "$p" ]; then
-                  PROV_APP_ID=$(security cms -D -i "$p" 2>/dev/null | /usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" /dev/stdin 2>/dev/null || true)
-                  if [[ "$PROV_APP_ID" == *"$BUNDLE_ID"* ]]; then
-                    DETECTED_NAME=$(security cms -D -i "$p" 2>/dev/null | /usr/libexec/PlistBuddy -c "Print :Name" /dev/stdin 2>/dev/null || true)
-                    if [ -n "$DETECTED_NAME" ]; then
-                      PROFILE_NAME="$DETECTED_NAME"
-                      echo "✓ Found matching installed profile: '$PROFILE_NAME'"
-                      break
-                    fi
-                  fi
-                fi
-              done
+          # The App Store profile name installed by match for one bundle id.
+          profile_name_for() {
+            local id="$1" name="" var_name
+            # 1. match/sigh environment variable
+            var_name="sigh_${id//./_}_appstore_profile-name"
+            name="${!var_name}"
+            if [ -z "$name" ]; then
+              var_name="sigh_${id}_appstore_profile-name"
+              name="${!var_name}"
             fi
-          fi
+            # 2. Installed mobileprovision files. Exact app id: the app's id is
+            #    a prefix of its extensions' ids, so a substring match could
+            #    pick an extension's profile for the app.
+            if [ -z "$name" ]; then
+              local dir="$HOME/Library/MobileDevice/Provisioning Profiles" p prov_app_id
+              if [ -d "$dir" ]; then
+                for p in "$dir"/*.mobileprovision; do
+                  [ -f "$p" ] || continue
+                  prov_app_id=$(security cms -D -i "$p" 2>/dev/null | /usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" /dev/stdin 2>/dev/null || true)
+                  # application-identifier is "<team or prefix>.<bundle id>".
+                  if [ "${prov_app_id#*.}" = "$id" ]; then
+                    name=$(security cms -D -i "$p" 2>/dev/null | /usr/libexec/PlistBuddy -c "Print :Name" /dev/stdin 2>/dev/null || true)
+                    [ -n "$name" ] && break
+                  fi
+                done
+              fi
+            fi
+            # 3. Fallback default
+            [ -z "$name" ] && name="match AppStore ${id}"
+            echo "$name"
+          }
 
-          # 3. Fallback default
-          if [ -z "$PROFILE_NAME" ]; then
-            PROFILE_NAME="match AppStore ${BUNDLE_ID}"
-          fi
-
+          PROFILE_NAME=$(profile_name_for "$BUNDLE_ID")
           echo "PROFILE_NAME=${PROFILE_NAME}" >> $GITHUB_ENV
           echo "✓ Using Provisioning Profile: ${PROFILE_NAME}"
+
+          PROFILE_ENTRIES="<key>${BUNDLE_ID}</key><string>${PROFILE_NAME}</string>"
+          # Each app extension: its profile, also written to
+          # /tmp/app_extension_profiles.txt ("<target>|<id>|<profile>") for the
+          # archive step.
+          : > /tmp/app_extension_profiles.txt
+          while read -r EXT_TARGET EXT_ID; do
+            [ -n "$EXT_ID" ] || continue
+            EXT_PROFILE=$(profile_name_for "$EXT_ID")
+            echo "✓ ${EXT_TARGET} (${EXT_ID}): ${EXT_PROFILE}"
+            PROFILE_ENTRIES="${PROFILE_ENTRIES}<key>${EXT_ID}</key><string>${EXT_PROFILE}</string>"
+            echo "${EXT_TARGET}|${EXT_ID}|${EXT_PROFILE}" >> /tmp/app_extension_profiles.txt
+          done < /tmp/app_extensions.txt
 
           cat > /tmp/ExportOptions.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -590,8 +668,7 @@ jobs:
             <string>${TEAM_ID}</string>
             <key>provisioningProfiles</key>
             <dict>
-              <key>${BUNDLE_ID}</key>
-              <string>${PROFILE_NAME}</string>
+              ${PROFILE_ENTRIES}
             </dict>
             <key>signingStyle</key>
             <string>manual</string>
@@ -616,6 +693,30 @@ jobs:
           echo "  - Bundle ID: ${BUNDLE_ID}"
           echo "  - Team ID: ${TEAM_ID}"
           echo "  - Profile Specifier: ${PROFILE_NAME}"
+
+          # App extensions: their own id and App Store profile. A command-line
+          # PROVISIONING_PROFILE_SPECIFIER would apply to every target, so it
+          # is set per target in the project (Release only).
+          if [ -s /tmp/app_extension_profiles.txt ]; then
+            TEAM_ID="${TEAM_ID}" ruby -e '
+              require "xcodeproj"
+              project = Xcodeproj::Project.open("ios/Runner.xcodeproj")
+              File.readlines("/tmp/app_extension_profiles.txt", chomp: true).each do |line|
+                name, id, profile = line.split("|", 3)
+                target = project.targets.find { |t| t.name == name }
+                next unless target
+                target.build_configurations.select { |c| c.name == "Release" }.each do |config|
+                  config.build_settings["PRODUCT_BUNDLE_IDENTIFIER"] = id
+                  config.build_settings["CODE_SIGN_STYLE"] = "Manual"
+                  config.build_settings["DEVELOPMENT_TEAM"] = ENV.fetch("TEAM_ID")
+                  config.build_settings["CODE_SIGN_IDENTITY"] = "Apple Distribution"
+                  config.build_settings["PROVISIONING_PROFILE_SPECIFIER"] = profile
+                end
+                puts "✓ #{name}: #{id} signed with #{profile}"
+              end
+              project.save
+            '
+          fi
 
           set -o pipefail
           xcodebuild archive \
