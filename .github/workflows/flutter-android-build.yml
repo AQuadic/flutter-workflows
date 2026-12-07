@@ -641,20 +641,29 @@ jobs:
           echo ""
           echo "=== Declared Permissions ==="
           PERM_COUNT=0
-          if command -v aapt &>/dev/null; then
-            PERMS=$(aapt dump permissions "$APK_PATH" 2>/dev/null \
-              | grep "uses-permission" \
-              | sed "s/.*name='//" | sed "s/'.*$//" \
-              | sort)
-            PERM_COUNT=$(echo "$PERMS" | grep -c . 2>/dev/null || echo 0)
-            echo "$PERMS" | head -20 | while read -r p; do echo "  • $p"; done
-            echo "  Total permissions: $PERM_COUNT"
-          else
-            # fallback بدون aapt — نعدّ من binary الـ manifest
-            PERM_COUNT=$(strings "$WORK_DIR/AndroidManifest.xml" 2>/dev/null \
-              | grep -c "android.permission" || echo 0)
-            echo "  (aapt not available — estimated permission count: $PERM_COUNT)"
+          # aapt2 مش على الـ PATH عادةً — ندوّر عليه في build-tools بتاع الـ SDK
+          AAPT2=$(command -v aapt2 2>/dev/null)
+          if [ -z "$AAPT2" ]; then
+            SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+            AAPT2=$(ls -d "$SDK_DIR"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)
           fi
+          PERMS=""
+          if [ -n "$AAPT2" ] && [ -x "$AAPT2" ]; then
+            echo "  (using $AAPT2)"
+            PERMS=$("$AAPT2" dump permissions "$APK_PATH" 2>/dev/null \
+              | grep "^uses-permission" \
+              | sed "s/.*name='//; s/'.*$//")
+          else
+            # fallback بدون aapt2 — الـ binary manifest متخزن UTF-16، فلازم strings -e l
+            echo "  (aapt2 not available — reading binary manifest)"
+            PERMS=$(strings -e l "$WORK_DIR/AndroidManifest.xml" 2>/dev/null \
+              | grep -o "android\.permission\.[A-Z0-9_]*")
+          fi
+          PERMS=$(printf '%s\n' "$PERMS" | grep . | sort -u)
+          PERM_COUNT=$(printf '%s\n' "$PERMS" | grep -c . || true)
+          PERM_COUNT=${PERM_COUNT:-0}
+          printf '%s\n' "$PERMS" | grep . | head -20 | while read -r p; do echo "  • $p"; done
+          echo "  Total permissions: $PERM_COUNT"
 
           # ── تنظيف ─────────────────────────────────
           rm -rf "$WORK_DIR"
