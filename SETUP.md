@@ -89,6 +89,7 @@ Configure secrets in your Flutter project under **Settings → Secrets and varia
 | `KEYSTORE_PASSWORD` | Android | Password for Android keystore |
 | `KEY_PASSWORD` | Android | Password for Android key |
 | `KEY_ALIAS` | Android | Android signing key alias |
+| `ANDROID_KEYSTORE_BASE64` | Android | Optional. The upload keystore (.jks) as base64 (`base64 -i upload-keystore.jks \| pbcopy` on macOS). Used only when `android/key.properties` is not committed; the build then writes `key.properties` from this secret and the three above. |
 | `PLAY_STORE_SERVICE_ACCOUNT` | Play Store | Service Account JSON from Google Play Console |
 | `APPSTORE_ACCOUNT_ID` | iOS | Branch name in certificates repository |
 | `CERTIFICATES_REPO_TOKEN` | iOS | Personal Access Token with read access to certificates repo |
