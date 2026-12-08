@@ -440,101 +440,24 @@ jobs:
           echo "🧪 Tests found and flutter_test configured. Running 'flutter test'..."
           flutter test
 
+      # Every output is uploaded as soon as it is built (artifact on a branch,
+      # GitHub release asset on a tag), so a later failure never loses it.
+
+      # ── 1. APK ────────────────────────────────────
       - name: Build APK
         run: flutter build apk --release
 
-      - name: Build App Bundle
-        run: |
-          if [[ "${{ inputs.enable-obfuscation }}" == "true" ]]; then
-            flutter build appbundle --release \
-              --obfuscate \
-              --split-debug-info=build/app/outputs/symbols
-          else
-            flutter build appbundle --release
-          fi
-
-      - name: Prepare Release Files
+      - name: Prepare APK
         run: |
           mkdir -p release-files
-          
-          PACKAGE_NAME="${{ steps.detect-bundle.outputs.bundle-id }}"
-          
-          cp build/app/outputs/flutter-apk/app-release.apk "release-files/${PACKAGE_NAME}-release.apk"
-          cp build/app/outputs/bundle/release/app-release.aab "release-files/${PACKAGE_NAME}-release.aab"
-          
-          if [[ "${{ inputs.enable-obfuscation }}" == "true" ]]; then
-            MAPPING_FILE=$(find build android -name "mapping.txt" -type f 2>/dev/null | head -n 1)
-            if [ -n "$MAPPING_FILE" ] && [ -f "$MAPPING_FILE" ]; then
-              cp "$MAPPING_FILE" "release-files/${PACKAGE_NAME}-mapping.txt"
-              echo "✓ Mapping file copied"
-            else
-              echo "⚠ Warning: mapping.txt not found"
-            fi
+          cp build/app/outputs/flutter-apk/app-release.apk "release-files/${{ steps.detect-bundle.outputs.bundle-id }}-release.apk"
 
-            if [ -d "build/app/outputs/symbols" ]; then
-              TARGET_ZIP="$(pwd)/release-files/${PACKAGE_NAME}-symbols.zip"
-              (cd build/app/outputs && zip -r "$TARGET_ZIP" symbols)
-              echo "✓ Debug symbols zipped to release-files/${PACKAGE_NAME}-symbols.zip"
-            else
-              echo "⚠ Warning: symbols directory not found"
-            fi
-          fi
-          
-          echo ""
-          echo "=== Release Files ==="
-          ls -lh release-files/
-
-      - name: Upload Debug Symbols to Firebase Crashlytics
-        if: ${{ inputs.enable-obfuscation == true }}
-        continue-on-error: true
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: |
-          if [ ! -d "build/app/outputs/symbols" ]; then
-            echo "ℹ No symbols directory found at build/app/outputs/symbols. Skipping Crashlytics upload."
-            exit 0
-          fi
-
-          APP_ID=""
-          if [ -f "firebase.json" ] && command -v jq &>/dev/null; then
-            APP_ID=$(jq -r '.flutter.platforms.android.default.appId // empty' firebase.json 2>/dev/null || true)
-          fi
-
-          if [ -z "$APP_ID" ] && [ -f "android/app/google-services.json" ] && command -v jq &>/dev/null; then
-            APP_ID=$(jq -r '.client[0].client_info.mobilesdk_app_id // empty' android/app/google-services.json 2>/dev/null || true)
-          fi
-
-          if [ -z "$APP_ID" ]; then
-            echo "⚠ Could not detect Firebase Android App ID. Skipping Crashlytics symbols upload."
-            exit 0
-          fi
-
-          echo "Found Firebase Android App ID: $APP_ID"
-
-          if [ -n "$FIREBASE_SERVICE_ACCOUNT" ]; then
-            echo "$FIREBASE_SERVICE_ACCOUNT" > "$HOME/firebase_service_account.json"
-            export GOOGLE_APPLICATION_CREDENTIALS="$HOME/firebase_service_account.json"
-          fi
-
-          if ! command -v firebase &>/dev/null; then
-            npm install -g firebase-tools
-          fi
-
-          echo "🚀 Uploading symbols to Firebase Crashlytics..."
-          firebase crashlytics:symbols:upload --app="$APP_ID" build/app/outputs/symbols || {
-            echo "⚠ Symbol upload encountered an issue, continuing build..."
-          }
-
-      # ─────────────────────────────────────────────
-      #  📊 APK Analysis Step
-      # ─────────────────────────────────────────────
       - name: Analyze APK
         id: apk-analysis
         run: |
           set +e
           PACKAGE_NAME="${{ steps.detect-bundle.outputs.bundle-id }}"
           APK_PATH="release-files/${PACKAGE_NAME}-release.apk"
-          AAB_PATH="release-files/${PACKAGE_NAME}-release.aab"
 
           # ── helper: bytes → MB بدون bc ──────────────
           bytes_to_mb() {
@@ -543,12 +466,9 @@ jobs:
 
           # ── حجم الملفات ──────────────────────────
           APK_BYTES=$(stat -c%s "$APK_PATH" 2>/dev/null || echo 0)
-          AAB_BYTES=$(stat -c%s "$AAB_PATH" 2>/dev/null || echo 0)
           APK_MB=$(bytes_to_mb $APK_BYTES)
-          AAB_MB=$(bytes_to_mb $AAB_BYTES)
 
           echo "📦 APK size: ${APK_MB} MB"
-          echo "📦 AAB size: ${AAB_MB} MB"
 
           # ── فك الضغط ─────────────────────────────
           WORK_DIR=$(mktemp -d)
@@ -671,7 +591,6 @@ jobs:
           # ── حفظ المتغيرات للـ release notes ────────
           {
             echo "APK_MB=${APK_MB}"
-            echo "AAB_MB=${AAB_MB}"
             echo "DEX_MB=${DEX_MB}"
             echo "DEX_COUNT=${DEX_COUNT}"
             echo "ASSETS_MB=${ASSETS_MB}"
@@ -693,48 +612,17 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Upload AAB to Artifacts
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.detect-bundle.outputs.bundle-id }}-aab
-          path: release-files/*-release.aab
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Upload Mapping File to Artifacts
-        if: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.enable-obfuscation == true }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.detect-bundle.outputs.bundle-id }}-mapping
-          path: release-files/*-mapping.txt
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Upload Symbols to Artifacts
-        if: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.enable-obfuscation == true }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.detect-bundle.outputs.bundle-id }}-symbols
-          path: release-files/*-symbols.zip
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Release to GitHub
+      - name: Release APK to GitHub
         uses: softprops/action-gh-release@v3
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: |
-            release-files/*-release.apk
-            release-files/*-release.aab
-            release-files/*-mapping.txt
-            release-files/*-symbols.zip
+          files: release-files/*-release.apk
           body: |
             ## 📦 Release Build
 
             ### Files:
             - **APK**: Direct installation file
-            - **AAB**: Google Play bundle${{ inputs.enable-obfuscation == true && ' (obfuscated)' || '' }}
+            - **AAB**: Google Play bundle${{ inputs.enable-obfuscation == true && ' (obfuscated)' || '' }}, attached when its build finishes
             ${{ inputs.enable-obfuscation == true && '- **mapping.txt**: ProGuard mapping for crash reports' || '' }}
             ${{ inputs.enable-obfuscation == true && '- **symbols.zip**: Dart debug symbols for stack trace deobfuscation' || '' }}
 
@@ -746,7 +634,6 @@ jobs:
             | File | Size |
             |------|------|
             | APK  | ${{ steps.apk-analysis.outputs.APK_MB }} MB |
-            | AAB  | ${{ steps.apk-analysis.outputs.AAB_MB }} MB |
 
             ### 🧩 APK Internal Breakdown
             | Section | Size |
@@ -777,3 +664,153 @@ jobs:
             | Icon Updated | ${{ inputs.icon-url != '' }} |
             | Commit   | ${{ github.sha }} |
           fail_on_unmatched_files: false
+
+      # ── 2. App Bundle ─────────────────────────────
+      - name: Build App Bundle
+        id: aab
+        continue-on-error: true
+        run: |
+          # Free the memory the APK build's Gradle daemon still holds.
+          (cd android && ./gradlew --stop) || true
+          if [[ "${{ inputs.enable-obfuscation }}" == "true" ]]; then
+            flutter build appbundle --release \
+              --obfuscate \
+              --split-debug-info=build/app/outputs/symbols
+          else
+            flutter build appbundle --release
+          fi
+
+      - name: Prepare App Bundle
+        id: aab-files
+        if: ${{ steps.aab.outcome == 'success' }}
+        run: |
+          PACKAGE_NAME="${{ steps.detect-bundle.outputs.bundle-id }}"
+          cp build/app/outputs/bundle/release/app-release.aab "release-files/${PACKAGE_NAME}-release.aab"
+          AAB_MB=$(awk "BEGIN { printf \"%.2f\", $(stat -c%s "release-files/${PACKAGE_NAME}-release.aab")/1048576 }")
+          echo "📦 AAB size: ${AAB_MB} MB"
+          echo "AAB_MB=${AAB_MB}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ inputs.enable-obfuscation }}" == "true" ]]; then
+            MAPPING_FILE=$(find build android -name "mapping.txt" -type f 2>/dev/null | head -n 1)
+            if [ -n "$MAPPING_FILE" ] && [ -f "$MAPPING_FILE" ]; then
+              cp "$MAPPING_FILE" "release-files/${PACKAGE_NAME}-mapping.txt"
+              echo "✓ Mapping file copied"
+            else
+              echo "⚠ Warning: mapping.txt not found"
+            fi
+          fi
+
+      - name: Upload AAB to Artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/') && steps.aab.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.detect-bundle.outputs.bundle-id }}-aab
+          path: release-files/*-release.aab
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload Mapping File to Artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/') && steps.aab.outcome == 'success' && inputs.enable-obfuscation == true }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.detect-bundle.outputs.bundle-id }}-mapping
+          path: release-files/*-mapping.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+      # The mapping goes up with the AAB: play-store-upload pairs them by name.
+      - name: Release App Bundle to GitHub
+        uses: softprops/action-gh-release@v3
+        if: ${{ startsWith(github.ref, 'refs/tags/') && steps.aab.outcome == 'success' }}
+        with:
+          files: |
+            release-files/*-release.aab
+            release-files/*-mapping.txt
+          append_body: true
+          body: |
+            📦 **AAB**: ${{ steps.aab-files.outputs.AAB_MB }} MB
+          fail_on_unmatched_files: false
+
+      - name: Note the missing App Bundle on the release
+        uses: softprops/action-gh-release@v3
+        if: ${{ startsWith(github.ref, 'refs/tags/') && steps.aab.outcome == 'failure' }}
+        with:
+          append_body: true
+          body: |
+            > ⚠️ **The App Bundle (AAB) build failed: this release has the APK only and was not sent to Google Play.**
+
+      # ── 3. Dart debug symbols ─────────────────────
+      - name: Prepare Debug Symbols
+        if: ${{ steps.aab.outcome == 'success' && inputs.enable-obfuscation == true }}
+        run: |
+          if [ -d "build/app/outputs/symbols" ]; then
+            TARGET_ZIP="$(pwd)/release-files/${{ steps.detect-bundle.outputs.bundle-id }}-symbols.zip"
+            (cd build/app/outputs && zip -r "$TARGET_ZIP" symbols)
+            echo "✓ Debug symbols zipped"
+          else
+            echo "⚠ Warning: symbols directory not found"
+          fi
+
+      - name: Upload Symbols to Artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/') && steps.aab.outcome == 'success' && inputs.enable-obfuscation == true }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.detect-bundle.outputs.bundle-id }}-symbols
+          path: release-files/*-symbols.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Release Debug Symbols to GitHub
+        uses: softprops/action-gh-release@v3
+        if: ${{ startsWith(github.ref, 'refs/tags/') && steps.aab.outcome == 'success' && inputs.enable-obfuscation == true }}
+        with:
+          files: release-files/*-symbols.zip
+          fail_on_unmatched_files: false
+
+      - name: Upload Debug Symbols to Firebase Crashlytics
+        if: ${{ steps.aab.outcome == 'success' && inputs.enable-obfuscation == true }}
+        continue-on-error: true
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          if [ ! -d "build/app/outputs/symbols" ]; then
+            echo "ℹ No symbols directory found at build/app/outputs/symbols. Skipping Crashlytics upload."
+            exit 0
+          fi
+
+          APP_ID=""
+          if [ -f "firebase.json" ] && command -v jq &>/dev/null; then
+            APP_ID=$(jq -r '.flutter.platforms.android.default.appId // empty' firebase.json 2>/dev/null || true)
+          fi
+
+          if [ -z "$APP_ID" ] && [ -f "android/app/google-services.json" ] && command -v jq &>/dev/null; then
+            APP_ID=$(jq -r '.client[0].client_info.mobilesdk_app_id // empty' android/app/google-services.json 2>/dev/null || true)
+          fi
+
+          if [ -z "$APP_ID" ]; then
+            echo "⚠ Could not detect Firebase Android App ID. Skipping Crashlytics symbols upload."
+            exit 0
+          fi
+
+          echo "Found Firebase Android App ID: $APP_ID"
+
+          if [ -n "$FIREBASE_SERVICE_ACCOUNT" ]; then
+            echo "$FIREBASE_SERVICE_ACCOUNT" > "$HOME/firebase_service_account.json"
+            export GOOGLE_APPLICATION_CREDENTIALS="$HOME/firebase_service_account.json"
+          fi
+
+          if ! command -v firebase &>/dev/null; then
+            npm install -g firebase-tools
+          fi
+
+          echo "🚀 Uploading symbols to Firebase Crashlytics..."
+          firebase crashlytics:symbols:upload --app="$APP_ID" build/app/outputs/symbols || {
+            echo "⚠ Symbol upload encountered an issue, continuing build..."
+          }
+
+      # The APK is already published; the run still goes red so a missing AAB is noticed.
+      - name: Fail if the App Bundle did not build
+        if: ${{ steps.aab.outcome == 'failure' }}
+        run: |
+          echo "::error::flutter build appbundle failed. The APK was uploaded; see the 'Build App Bundle' step for the cause."
+          exit 1
