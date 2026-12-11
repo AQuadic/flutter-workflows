@@ -22,6 +22,14 @@ on:
         required: false
         type: string
         default: 'self-hosted'
+      whatsnew-directory:
+        description: >-
+          Folder in the calling repository, at the release tag, holding the
+          release notes as whatsnew-<locale> files (e.g. whatsnew-en-US,
+          whatsnew-ar; max 500 characters each). Empty: no release notes.
+        required: false
+        type: string
+        default: ''
     secrets:
       PLAY_STORE_SERVICE_ACCOUNT:
         required: true
@@ -197,10 +205,35 @@ jobs:
             exit 1
           fi
 
+      # Release notes live in the calling repository; this job never checked
+      # it out, so they were never sent. Fetch only the notes folder, at the
+      # released tag.
+      - name: Checkout release notes
+        if: inputs.whatsnew-directory != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.discover-aabs.outputs.tag }}
+          path: ./source
+          sparse-checkout: ${{ inputs.whatsnew-directory }}
+          sparse-checkout-cone-mode: false
+
       - name: Resolve upload params
         id: params
         run: |
-          [ -d "whatsnew" ]              && echo "whatsnew_dir=./whatsnew/"            >> $GITHUB_OUTPUT || echo "whatsnew_dir=" >> $GITHUB_OUTPUT
+          NOTES_DIR=""
+          if [ -n "${{ inputs.whatsnew-directory }}" ]; then
+            NOTES_DIR="./source/${{ inputs.whatsnew-directory }}"
+          elif [ -d "whatsnew" ]; then
+            NOTES_DIR="./whatsnew"
+          fi
+          if [ -n "$NOTES_DIR" ] && ls "$NOTES_DIR"/whatsnew-* >/dev/null 2>&1; then
+            echo "whatsnew_dir=${NOTES_DIR%/}/" >> $GITHUB_OUTPUT
+            echo "📝 Release notes:"
+            for f in "$NOTES_DIR"/whatsnew-*; do echo "  $(basename "$f"): $(wc -m < "$f") characters"; done
+          else
+            [ -n "${{ inputs.whatsnew-directory }}" ] && echo "::warning::No whatsnew-<locale> files in ${{ inputs.whatsnew-directory }} at ${{ needs.discover-aabs.outputs.tag }}; uploading without release notes."
+            echo "whatsnew_dir=" >> $GITHUB_OUTPUT
+          fi
           [ -f "./download/mapping.txt" ] && echo "mapping_file=./download/mapping.txt" >> $GITHUB_OUTPUT || echo "mapping_file=" >> $GITHUB_OUTPUT
 
       - name: Upload to Play Store (completed)
@@ -213,11 +246,31 @@ jobs:
           releaseFiles: ./download/${{ steps.aab.outputs.name }}
           track: ${{ inputs.play_store_track || vars.PLAY_STORE_TRACK || 'internal' }}
           status: completed
-          # whatsNewDirectory: ${{ steps.params.outputs.whatsnew_dir }}
+          whatsNewDirectory: ${{ steps.params.outputs.whatsnew_dir }}
           mappingFile: ${{ steps.params.outputs.mapping_file }}
 
+      # Release notes must never block a release: if the upload with notes
+      # failed (e.g. a language missing from the store listing), upload again
+      # without them, as before notes were sent.
+      - name: Upload to Play Store (completed, without release notes)
+        id: upload_plain
+        if: steps.upload.outcome == 'failure' && steps.params.outputs.whatsnew_dir != ''
+        continue-on-error: true
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_STORE_SERVICE_ACCOUNT }}
+          packageName: ${{ steps.aab.outputs.package_name }}
+          releaseFiles: ./download/${{ steps.aab.outputs.name }}
+          track: ${{ inputs.play_store_track || vars.PLAY_STORE_TRACK || 'internal' }}
+          status: completed
+          mappingFile: ${{ steps.params.outputs.mapping_file }}
+
+      - name: Warn that release notes were dropped
+        if: steps.upload_plain.outcome == 'success'
+        run: echo "::warning::Uploaded WITHOUT release notes; the upload with notes from ${{ inputs.whatsnew-directory }} failed (see the first upload step)."
+
       - name: Upload to Play Store (draft fallback)
-        if: steps.upload.outcome == 'failure'
+        if: steps.upload.outcome == 'failure' && steps.upload_plain.outcome != 'success'
         uses: r0adkll/upload-google-play@v1
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_STORE_SERVICE_ACCOUNT }}
@@ -225,7 +278,6 @@ jobs:
           releaseFiles: ./download/${{ steps.aab.outputs.name }}
           track: ${{ inputs.play_store_track || vars.PLAY_STORE_TRACK || 'internal' }}
           status: draft
-          # whatsNewDirectory: ${{ steps.params.outputs.whatsnew_dir }}
           mappingFile: ${{ steps.params.outputs.mapping_file }}
 
       - name: Summary

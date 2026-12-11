@@ -160,7 +160,7 @@ Automatically discovers `.aab` artifacts from GitHub Releases and uploads them t
 - ✅ Matrix upload for multiple AABs in a single release
 - ✅ Uploads to any Google Play track (`internal`, `alpha`, `beta`, `production`)
 - ✅ Uploads ProGuard `mapping.txt` and native debug symbols archive (`symbols.zip`)
-- ✅ Automatically incorporates localized release notes from `whatsnew/` folder
+- ✅ Sends localized release notes ("What's new") from the folder named by `whatsnew-directory` (files `whatsnew-<locale>`, e.g. `whatsnew-en-US`, `whatsnew-ar`), read at the release tag; if Play rejects them, the release is uploaded without notes and the run shows a warning
 - ✅ Automatically detects package name from AAB asset names
 
 ### Usage:
@@ -187,6 +187,7 @@ jobs:
 | `use_latest` | Fetch latest release tag if not triggered directly by a tag | No | `false` |
 | `release_tag` | Explicit release tag override | No | `''` |
 | `runner-type` | Runner type | No | `'self-hosted'` |
+| `whatsnew-directory` | Folder in your repository with `whatsnew-<locale>` release-notes files (max 500 characters each), e.g. `distribution/whatsnew`. Empty: no release notes | No | `''` |
 
 ### Secrets:
 
