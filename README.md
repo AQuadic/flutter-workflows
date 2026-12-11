@@ -146,6 +146,16 @@ jobs:
 | `FIREBASE_SERVICE_ACCOUNT` | Firebase Service Account JSON (required if `firebase-project-id` is used) | No |
 | `PAT_TOKEN` | Personal Access Token for private Git dependencies | No |
 
+### App extensions (e.g. a Notification Service Extension)
+
+App extensions embedded in `Runner` are detected from `ios/Runner.xcodeproj` and signed with their own App Store profile: Match runs for the app and every extension, `ExportOptions.plist` lists each profile, and each extension target gets its profile before the archive. With `bundle-id`, an extension id that extends the app's (`com.old.app.Ext`) becomes `com.new.app.Ext`.
+
+Match runs **read-only** on CI, so the certificates repo must already hold an App Store profile for every extension id. Create them once from a Mac (this also creates the App IDs in the Apple Developer portal), and add `--force` after enabling a new capability on an App ID so its profile includes it:
+
+```bash
+fastlane match appstore --app_identifier "com.example.app,com.example.app.NotificationService" --git_branch <APPSTORE_ACCOUNT_ID>
+```
+
 > 📖 **Full iOS Setup Guide:** For an end-to-end walkthrough on setting up Fastlane Match, Apple API keys, and certificate repositories, check out [iOS-README.md](iOS-README.md) (in Arabic).
 
 ---
