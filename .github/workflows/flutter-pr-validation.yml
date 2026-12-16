@@ -100,6 +100,23 @@ jobs:
         id: fvm-config-action
         continue-on-error: true
 
+      # Persistent self-hosted runners keep $RUNNER_TOOL_CACHE/flutter across jobs.
+      # If a prior run was cancelled mid-extraction, subosito/flutter-action sees
+      # the directory and skips re-extracting, crashing at `flutter --version`.
+      - name: Clean incomplete Flutter cache
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TOOL_DIR="${RUNNER_TOOL_CACHE:-$HOME/_work/_tool}/flutter"
+          if [ -d "$TOOL_DIR" ]; then
+            for dir in "$TOOL_DIR"/*; do
+              if [ -d "$dir" ] && { [ ! -x "$dir/flutter/bin/flutter" ] || [ ! -f "$dir/flutter/bin/internal/shared.sh" ] || [ ! -d "$dir/flutter/packages/flutter_tools" ]; }; then
+                echo "⚠ Removing incomplete Flutter SDK cache: $dir"
+                rm -rf "$dir"
+              fi
+            done
+          fi
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
